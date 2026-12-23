@@ -364,6 +364,16 @@ The engine layer uses iTop's InterfaceDiscovery system to locate available engin
 
 Unlike the chat engines, embedding engines are **not** discovered via `InterfaceDiscovery` and are not wired to any `module.itomig-ai-base.php` configuration block — a consumer extension instantiates one directly with its own configuration array (`url`, `api_key`, `model`, `dimensions`) and passes it to `EmbeddingService`.
 
+### Speech-to-Text Engine Layer (`src/Engine/SpeechToText/`)
+
+**New in 26.4.0.** A separate engine hierarchy for speech-to-text (audio transcription), structurally mirroring the embedding engine layer. It uses the audio transcription API of the configured endpoint (`audio/transcriptions`), not the chat completions API: the STT model (e.g. `whisper-1`) is independent of the configured chat model, and STT can run against a different provider than the chat engine.
+
+- **iSpeechToTextEngineInterface**: Contract for STT engines (`GetEngineName()`, `GetEngine($configuration)`, `GetAudioTranscriber()`)
+- **GenericSpeechToTextEngine**: Abstract base class holding url, API key, model, model options and timeout
+- **OpenAISpeechToTextEngine**: The only concrete implementation so far. Built on LLPhant's `OpenAIAudio` (already part of the pinned LLPhant version), so any OpenAI-compatible transcription endpoint works (OpenAI, Groq, LocalAI, ...) by setting `url`
+
+Like the embedding engines, STT engines are **not** wired to any configuration block — a consumer extension instantiates one directly with its own configuration array (`url`, `api_key`, `model`, `model_options`, `timeout`) and passes it to `SpeechToTextService`. Supported models are whisper-1-compatible transcription models; note that OpenAI's newer `gpt-4o-transcribe` models only accept `json`/`text` response formats and are therefore not usable through LLPhant (which requests `verbose_json`).
+
 ### Service Layer (`src/Service/`)
 
 - **AIService**: Main service class that other iTop extensions should use. Responsibilities:
@@ -377,6 +387,8 @@ Unlike the chat engines, embedding engines are **not** discovered via `Interface
   - Provides both high-level and low-level API methods
 
 - **EmbeddingService** (`src/Service/EmbeddingService.php`): **New in 26.3.0.** Thin wrapper around an `iEmbeddingEngineInterface` engine's LLPhant generator. Provides `GetEmbedding(string $sMessage): array` for a single text, `GetEmbeddingsForTexts(array $aTexts): array` for a batch keyed by the caller's own array keys, and `GetEmbeddingsForChunkedTexts(array $aChunkedTexts): array` for pre-chunked documents (nested by chunk number). `GetEmbeddingGeneratorMaxBatchSize()` and `GetEmbeddingLength()` expose the engine's batching limit and vector dimensionality. Intended for consumer extensions building retrieval/similarity features (e.g. semantic search over tickets or FAQ entries); this extension does not persist or index embeddings itself.
+
+- **SpeechToTextService** (`src/Service/SpeechToTextService.php`): **New in 26.4.0.** Thin wrapper around an `iSpeechToTextEngineInterface` engine's LLPhant audio transcriber. `TranscribeAudioFile(string $sFilePath)` transcribes an existing audio file, `TranscribeAudioContent(string $sBinaryContent, string $sFileExtension)` and `TranscribeAudioContentBase64(...)` transcribe audio received as raw binary or base64 (e.g. a browser recording) through a short-lived temp file that is deleted right after the call. All methods return a `TranscriptionResult` value object (`text`, `language`, `durationInSeconds`). Endpoint errors are mapped onto the extension's typed exception family (`AIAuthException`, `AIRateLimitException`, `AINetworkException`). Transcripts are not screened by guardrails; the caller is responsible for applying guardrail checks where needed.
 
 ### Helper Classes
 
@@ -720,6 +732,33 @@ $aVectors = $oEmbeddingService->GetEmbeddingsForTexts([
 ]);
 ```
 
+### Using Speech-to-Text
+
+**New in 26.4.0.** Speech-to-text is independent of the configured chat engine: instantiate an STT engine and wrap it in `SpeechToTextService`.
+
+```php
+use Itomig\iTop\Extension\AIBase\Engine\SpeechToText\OpenAISpeechToTextEngine;
+use Itomig\iTop\Extension\AIBase\Service\SpeechToTextService;
+
+$oEngine = OpenAISpeechToTextEngine::GetEngine([
+    'api_key' => 'your-api-key',
+    'model'   => 'whisper-1',
+    // 'url'    => 'https://your-openai-compatible-endpoint.com',  // optional
+]);
+
+$oSpeechToTextService = new SpeechToTextService($oEngine);
+
+// An existing audio file (e.g. an attachment)
+$oResult = $oSpeechToTextService->TranscribeAudioFile('/path/to/attachment.webm');
+
+// Audio received from the browser (e.g. a MediaRecorder upload)
+$oResult = $oSpeechToTextService->TranscribeAudioContentBase64($sBase64Audio, 'webm');
+
+echo $oResult->text;              // the transcript
+echo $oResult->language;          // detected language, if reported by the endpoint
+echo $oResult->durationInSeconds; // audio duration in seconds, if reported
+```
+
 ### Adding Custom System Prompts
 
 ```php
@@ -886,6 +925,7 @@ If adding additional response processing, add it to the `AIBaseHelper` class.
 ### 26.4.0 (TBD)
 
 **New:**
+- Speech-to-text: new engine family `src/Engine/SpeechToText/` (`iSpeechToTextEngineInterface`, `GenericSpeechToTextEngine`, `OpenAISpeechToTextEngine`) and `SpeechToTextService` (`TranscribeAudioFile()`, `TranscribeAudioContent()`, `TranscribeAudioContentBase64()`, returning a `TranscriptionResult`), built on LLPhant's `OpenAIAudio` for audio transcription against OpenAI-compatible endpoints. Instantiated at runtime by consumer extensions, independent of the configured chat engine; purely additive.
 - `AIVisionHelper` — the image payload contract of image input (per-image size limit, supported media types, media type detection from the bytes, base64 and MIME validation) is public for consumers of ai-base: `detectMediaType()`, `validateImage()`, `normalizeImages()`, constants `MAX_VISION_IMAGE_BYTES` and `SUPPORTED_MEDIA_TYPES`. Consumers can validate images before `ContinueConversation()` and skip a single invalid image instead of failing the whole turn; the engines validate through the same helper.
 - `AIObjectTools::IsAttributeSafeForAI(DBObject $oObject, string $sAttCode): bool` — a `public static` single authority for credential filtering, for extensions building AI prompts from attribute lists. Resolves external fields to their final attribute definition (so a field pointing at a password on another class is recognized) and returns whether the value may be included in a prompt. Complements `GetFilteredAttributeValues()` (which reads *values*) with a check-only variant for callers that filter *lists* of attribute codes.
 
